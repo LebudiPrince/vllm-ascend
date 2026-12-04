@@ -478,7 +478,12 @@ def run(
     if block_num is None:
         block_num = _default_blocks()
     if blocks_per_row is None:
-        blocks_per_row = max(1, block_num // rows) if rows <= block_num else 1
+        # Compact plans pack their misses into a few rows, so a single lane per
+        # row leaves most vector cores idle; a floor of 8 lanes also improves
+        # dense plans (fewer rows per block). Small row counts take the ceil
+        # so every core still gets a lane when the plan has few rows.
+        blocks_per_row = max(8, (block_num + rows - 1) // rows)
+        blocks_per_row = min(blocks_per_row, max(1, block_num))
     if blocks_per_row < 1:
         raise ValueError("blocks_per_row must be positive")
     launch_blocks = min(block_num, rows * blocks_per_row)
