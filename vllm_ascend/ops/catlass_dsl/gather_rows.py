@@ -136,6 +136,114 @@ def gather_rows_kernel(
                                         mutexes[bi].unlock(pipe=tla.pipes.MTE3)
 
 
+@tla.jit
+def _mask_one(host, hot, source, destination, mask, row, col, state_ok, buffer, mutex,
+              HOST_ROWS, HOT_ROWS, ROW_BYTES, HOT_BLOCK, HOT_STRIDE_BYTES,
+              CONTIGUOUS, HAS_STATE):
+    zero = 0
+    copy = mask[row, col].to(tla.Int32) != zero
+    src = source[row, col]
+    dst = destination[row, col]
+    if tla.const_expr(HAS_STATE):
+        copy = copy and state_ok
+    if copy:
+        if src >= zero:
+            if dst >= zero:
+                if dst < HOT_ROWS:
+                    if src < HOST_ROWS:
+                        row_layout = tla.make_layout(
+                            tla.make_shape(1, ROW_BYTES),
+                            tla.make_stride(ROW_BYTES, 1),
+                            origin_shape=tla.make_shape(1, ROW_BYTES),
+                        )
+                        src_offset = src.to(tla.Int64) * tla.Int64(ROW_BYTES)
+                        if tla.const_expr(CONTIGUOUS):
+                            dst_offset = dst.to(tla.Int64) * tla.Int64(ROW_BYTES)
+                        else:
+                            dst_offset = (
+                                dst.to(tla.Int64) // tla.Int64(HOT_BLOCK)
+                            ) * tla.Int64(HOT_STRIDE_BYTES) + (
+                                dst.to(tla.Int64) % tla.Int64(HOT_BLOCK)
+                            ) * tla.Int64(ROW_BYTES)
+                        gm_src = tla.make_tensor(host.ptr + src_offset, row_layout)
+                        gm_dst = tla.make_tensor(hot.ptr + dst_offset, row_layout)
+                        mutex.lock(pipe=tla.pipes.MTE2)
+                        tla.copy(buffer, gm_src)
+                        mutex.unlock(pipe=tla.pipes.MTE2)
+                        mutex.lock(pipe=tla.pipes.MTE3)
+                        tla.copy(gm_dst, buffer)
+                        mutex.unlock(pipe=tla.pipes.MTE3)
+
+
+@tla.jit
+def _mask_group4(host, hot, source, destination, mask, row, base, state_ok,
+                 group_buf, group_mutex,
+                 buf0, mut0, buf1, mut1, buf2, mut2, buf3, mut3,
+                 HOST_ROWS, HOT_ROWS, ROW_BYTES, HOT_BLOCK, HOT_STRIDE_BYTES,
+                 CONTIGUOUS, HAS_STATE):
+    """Copy four consecutive slots in one DMA when the run is contiguous."""
+    zero = 0
+    m0 = mask[row, base].to(tla.Int32) != zero
+    m1 = mask[row, base + 1].to(tla.Int32) != zero
+    m2 = mask[row, base + 2].to(tla.Int32) != zero
+    m3 = mask[row, base + 3].to(tla.Int32) != zero
+    s0 = source[row, base]
+    s1 = source[row, base + 1]
+    s2 = source[row, base + 2]
+    s3 = source[row, base + 3]
+    d0 = destination[row, base]
+    d1 = destination[row, base + 1]
+    d2 = destination[row, base + 2]
+    d3 = destination[row, base + 3]
+    ok = m0 and m1 and m2 and m3
+    if tla.const_expr(HAS_STATE):
+        ok = ok and state_ok
+    consecutive = (
+        (s1 == s0 + 1) and (s2 == s0 + 2) and (s3 == s0 + 3)
+        and (d1 == d0 + 1) and (d2 == d0 + 2) and (d3 == d0 + 3)
+    )
+    in_range = (s0 >= zero) and (d0 >= zero) and (s0 + 3 < HOST_ROWS) and (d0 + 3 < HOT_ROWS)
+    same_block = True
+    if tla.const_expr(not CONTIGUOUS):
+        same_block = (d0 // HOT_BLOCK) == ((d0 + 3) // HOT_BLOCK)
+    if ok and consecutive and in_range and same_block:
+        group_layout = tla.make_layout(
+            tla.make_shape(1, 4 * ROW_BYTES),
+            tla.make_stride(4 * ROW_BYTES, 1),
+            origin_shape=tla.make_shape(1, 4 * ROW_BYTES),
+        )
+        src_offset = s0.to(tla.Int64) * tla.Int64(ROW_BYTES)
+        if tla.const_expr(CONTIGUOUS):
+            dst_offset = d0.to(tla.Int64) * tla.Int64(ROW_BYTES)
+        else:
+            dst_offset = (
+                d0.to(tla.Int64) // tla.Int64(HOT_BLOCK)
+            ) * tla.Int64(HOT_STRIDE_BYTES) + (
+                d0.to(tla.Int64) % tla.Int64(HOT_BLOCK)
+            ) * tla.Int64(ROW_BYTES)
+        gm_src = tla.make_tensor(host.ptr + src_offset, group_layout)
+        gm_dst = tla.make_tensor(hot.ptr + dst_offset, group_layout)
+        group_mutex.lock(pipe=tla.pipes.MTE2)
+        tla.copy(group_buf, gm_src)
+        group_mutex.unlock(pipe=tla.pipes.MTE2)
+        group_mutex.lock(pipe=tla.pipes.MTE3)
+        tla.copy(gm_dst, group_buf)
+        group_mutex.unlock(pipe=tla.pipes.MTE3)
+    else:
+        _mask_one(host, hot, source, destination, mask, row, base, state_ok,
+                  buf0, mut0, HOST_ROWS, HOT_ROWS, ROW_BYTES, HOT_BLOCK,
+                  HOT_STRIDE_BYTES, CONTIGUOUS, HAS_STATE)
+        _mask_one(host, hot, source, destination, mask, row, base + 1, state_ok,
+                  buf1, mut1, HOST_ROWS, HOT_ROWS, ROW_BYTES, HOT_BLOCK,
+                  HOT_STRIDE_BYTES, CONTIGUOUS, HAS_STATE)
+        _mask_one(host, hot, source, destination, mask, row, base + 2, state_ok,
+                  buf2, mut2, HOST_ROWS, HOT_ROWS, ROW_BYTES, HOT_BLOCK,
+                  HOT_STRIDE_BYTES, CONTIGUOUS, HAS_STATE)
+        _mask_one(host, hot, source, destination, mask, row, base + 3, state_ok,
+                  buf3, mut3, HOST_ROWS, HOT_ROWS, ROW_BYTES, HOT_BLOCK,
+                  HOT_STRIDE_BYTES, CONTIGUOUS, HAS_STATE)
+
+
 @tla.kernel
 def gather_rows_mask_kernel(
     host: tla.Tensor,
@@ -150,6 +258,7 @@ def gather_rows_mask_kernel(
     ROW_BYTES: tla.Constexpr[int],
     HOT_BLOCK: tla.Constexpr[int],
     HOT_STRIDE_BYTES: tla.Constexpr[int],
+    CONTIGUOUS: tla.Constexpr[bool],
     TOP_K: tla.Constexpr[int],
     ATTENTION_BLOCK: tla.Constexpr[int],
     HOT_SHIFT: tla.Constexpr[int],
@@ -172,6 +281,21 @@ def gather_rows_mask_kernel(
         buffers[bi] = tla.make_tensor(ptr, row_layout)
         mutexes[bi] = tla.mutex(resource="gather_row", id=bi)
     att_mutex = tla.mutex(resource="gather_att", id=BUFS)
+    group_mutex_a = tla.mutex(resource="gather_group_a", id=BUFS + 1)
+    group_mutex_b = tla.mutex(resource="gather_group_b", id=BUFS + 2)
+    group_layout = tla.make_layout(
+        tla.make_shape(1, 4 * ROW_BYTES),
+        tla.make_stride(4 * ROW_BYTES, 1),
+        origin_shape=tla.make_shape(1, 4 * ROW_BYTES),
+    )
+    group_a = tla.make_tensor(
+        tla.allocate(4 * ROW_BYTES, tla.Int8, tla.AddressSpace.ub, UB_ALIGNMENT),
+        group_layout,
+    )
+    group_b = tla.make_tensor(
+        tla.allocate(4 * ROW_BYTES, tla.Int8, tla.AddressSpace.ub, UB_ALIGNMENT),
+        group_layout,
+    )
     att_gm_layout = tla.make_layout(
         tla.make_shape(1, TOP_K),
         tla.make_stride(TOP_K, 1),
@@ -195,11 +319,20 @@ def gather_rows_mask_kernel(
     row_lane = gid % BLOCKS_PER_ROW
     first_row = gid // BLOCKS_PER_ROW
     row_step = blocks // BLOCKS_PER_ROW
-    groups = (top_k + BLOCKS_PER_ROW * BUFS - 1) // (BLOCKS_PER_ROW * BUFS)
+    span = (TOP_K + BLOCKS_PER_ROW - 1) // BLOCKS_PER_ROW
     zero = 0
 
     with tla.vector():
         for row in tla.range(first_row, rows, row_step):
+            state_ok = True
+            if tla.const_expr(HAS_STATE):
+                state_ok = state[row] >= zero
+            start = row_lane * span
+            end = start + span
+            if end > top_k:
+                end = top_k
+            if end < start:
+                end = start
             if tla.const_expr(HAS_ATTENTION):
                 row_offset = row * TOP_K
                 gm_dst_row = tla.make_tensor(destination.ptr + row_offset, att_gm_layout)
@@ -209,7 +342,7 @@ def gather_rows_mask_kernel(
                 att_mutex.unlock(pipe=tla.pipes.MTE2)
                 att_mutex.lock(pipe=tla.pipes.VECTOR)
                 if tla.const_expr(HAS_STATE):
-                    if state[row] >= zero:
+                    if state_ok:
                         _attention_values(
                             att_mat, top_k, HOT_SHIFT, ATTENTION_SHIFT, HOT_BLOCK - 1
                         )
@@ -223,39 +356,35 @@ def gather_rows_mask_kernel(
                 att_mutex.lock(pipe=tla.pipes.MTE3)
                 tla.copy(gm_att_row, att_mat)
                 att_mutex.unlock(pipe=tla.pipes.MTE3)
-            for group in tla.range(groups):
-                for bi in tla.range_constexpr(BUFS):
-                    col = row_lane + (group * BUFS + bi) * BLOCKS_PER_ROW
-                    if col < top_k:
-                        copy = mask[row, col].to(tla.Int32) != zero
-                        if tla.const_expr(HAS_STATE):
-                            copy = copy and (state[row] >= zero)
-                        if copy:
-                            src = source[row, col]
-                            dst = destination[row, col]
-                            if src >= zero:
-                                if dst >= zero:
-                                    if dst < HOT_ROWS:
-                                        if src < HOST_ROWS:
-                                            src_offset = src.to(tla.Int64) * tla.Int64(ROW_BYTES)
-                                            dst_offset = (
-                                                dst.to(tla.Int64) // tla.Int64(HOT_BLOCK)
-                                            ) * tla.Int64(HOT_STRIDE_BYTES) + (
-                                                dst.to(tla.Int64) % tla.Int64(HOT_BLOCK)
-                                            ) * tla.Int64(ROW_BYTES)
-                                            gm_src = tla.make_tensor(
-                                                host.ptr + src_offset, row_layout
-                                            )
-                                            gm_dst = tla.make_tensor(
-                                                hot.ptr + dst_offset, row_layout
-                                            )
-                                            mutexes[bi].lock(pipe=tla.pipes.MTE2)
-                                            tla.copy(buffers[bi], gm_src)
-                                            mutexes[bi].unlock(pipe=tla.pipes.MTE2)
-                                            mutexes[bi].lock(pipe=tla.pipes.MTE3)
-                                            tla.copy(gm_dst, buffers[bi])
-                                            mutexes[bi].unlock(pipe=tla.pipes.MTE3)
-
+            pairs = (end - start) // 8
+            for pair in tla.range(pairs):
+                base = start + pair * 8
+                _mask_group4(
+                    host, hot, source, destination, mask, row, base, state_ok,
+                    group_a, group_mutex_a,
+                    buffers[0], mutexes[0], buffers[1], mutexes[1],
+                    buffers[2], mutexes[2], buffers[3 % BUFS], mutexes[3 % BUFS],
+                    HOST_ROWS, HOT_ROWS, ROW_BYTES, HOT_BLOCK, HOT_STRIDE_BYTES,
+                    CONTIGUOUS, HAS_STATE,
+                )
+                _mask_group4(
+                    host, hot, source, destination, mask, row, base + 4, state_ok,
+                    group_b, group_mutex_b,
+                    buffers[0], mutexes[0], buffers[1], mutexes[1],
+                    buffers[2], mutexes[2], buffers[3 % BUFS], mutexes[3 % BUFS],
+                    HOST_ROWS, HOT_ROWS, ROW_BYTES, HOT_BLOCK, HOT_STRIDE_BYTES,
+                    CONTIGUOUS, HAS_STATE,
+                )
+            tail = start + pairs * 8
+            for t in tla.range_constexpr(8):
+                col_t = tail + t
+                if col_t < end:
+                    _mask_one(
+                        host, hot, source, destination, mask, row, col_t, state_ok,
+                        buffers[t % BUFS], mutexes[t % BUFS],
+                        HOST_ROWS, HOT_ROWS, ROW_BYTES, HOT_BLOCK,
+                        HOT_STRIDE_BYTES, CONTIGUOUS, HAS_STATE,
+                    )
 
 _COMPILED: dict[tuple[int, ...], object] = {}
 
@@ -443,6 +572,7 @@ def gather_rows(
                          tuple(mask_u8.shape))
     has_state = bool(state is not None)
     has_attention = bool(attention is not None)
+    contiguous = hot_stride_bytes == hot_block * row_bytes
     if has_attention:
         if attention_block < hot_block:
             raise ValueError("attention_block must cover a physical block")
@@ -473,8 +603,8 @@ def gather_rows(
         artifact = tla.compile(
             gather_rows_mask_kernel, host_t, hot_t, src_t, dst_t, mask_t, att_t,
             state_t, host_rows, hot_rows, row_bytes, hot_block, hot_stride_bytes,
-            top_k, attention_block, hot_shift, attention_shift, buffers,
-            blocks_per_row, has_attention, has_state,
+            contiguous, top_k, attention_block, hot_shift, attention_shift,
+            buffers, blocks_per_row, has_attention, has_state,
             options="--npu-arch 3510",
         )
         _COMPILED[key] = artifact
